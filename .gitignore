@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+
+# Private keys must never get into this repository
+*KEEP-PRIVATE*
+*.p12
+*.jks

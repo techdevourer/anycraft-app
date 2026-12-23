@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- This line forbids the page to load or send anything. The key never leaves this computer. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnyCraft signing key</title>
+<style>
+  :root { --rainbow: linear-gradient(90deg, #ff3b4e, #ff9500, #ffe600, #3dff3d, #00e5ff, #3b82f6, #c84bff); }
+  body { margin: 0; padding: 40px 20px 80px; background: #08070c; color: #f4f2fa; font: 16px/1.55 system-ui, sans-serif; }
+  main { max-width: 680px; margin: 0 auto; }
+  h1 { margin: 0; font-size: 44px; letter-spacing: 4px; line-height: 1.1; background: var(--rainbow); -webkit-background-clip: text; background-clip: text; color: transparent; width: max-content; }
+  h2 { font-size: 20px; margin: 36px 0 6px; }
+  p { margin: 8px 0; color: #c9c4d6; }
+  b { color: #f4f2fa; }
+  a { color: #00e5ff; }
+  button { font: 600 15px system-ui, sans-serif; color: #f4f2fa; cursor: pointer; padding: 11px 18px; border: 2px solid transparent; border-radius: 12px;
+    background: linear-gradient(#14121b, #14121b) padding-box, var(--rainbow) border-box; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, a:focus-visible { outline: 3px solid #00e5ff; outline-offset: 3px; }
+  .secret { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin: 12px 0; }
+  .secret code { min-width: 190px; }
+  code { font: 15px ui-monospace, Consolas, monospace; color: #f4f2fa; overflow-wrap: anywhere; }
+  .warn { color: #ffb84d; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ANYCRAFT</h1>
+  <p>Makes the private key that proves an AnyCraft update really comes from you. It is made on this computer and is not sent anywhere.</p>
+  <p class="warn">Do this only once. Everyone who installs your app depends on this one key.</p>
+  <p><button id="make">MAKE MY KEY</button> <span id="status" role="status"></span></p>
+
+  <section id="result" hidden>
+    <h2>1. Keep the file safe</h2>
+    <p><b>AnyCraft-signing-key-KEEP-PRIVATE.txt</b> is in your downloads. Copy it to two safe places, such as a USB stick and your
+      password manager. Never put it on GitHub or your website, and never send it to anyone.</p>
+    <p>If you lose it, people have to uninstall the app before they can install your next version.</p>
+    <p><button id="again">DOWNLOAD THE FILE AGAIN</button></p>
+
+    <h2>2. Give the key to GitHub</h2>
+    <p>Open <a href="https://github.com/techdevourer/anycraft-app/settings/secrets/actions/new" target="_blank" rel="noopener">New repository secret</a>
+      twice, once for each line below. Copy the name into <b>Name</b> and the value into <b>Secret</b>, then press <b>Add secret</b>.
+      GitHub keeps them hidden, and uses them only to sign your releases.</p>
+    <div class="secret"><code>SIGNING_KEY</code><button data-copy="SIGNING_KEY">COPY NAME</button><button data-secret="key">COPY VALUE</button></div>
+    <div class="secret"><code>SIGNING_PASSWORD</code><button data-copy="SIGNING_PASSWORD">COPY NAME</button><button data-secret="password">COPY VALUE</button></div>
+
+    <h2>3. For Google's developer registration</h2>
+    <p>This fingerprint is public. Google asks for it when you register the app.</p>
+    <p><code id="fingerprint"></code></p>
+  </section>
+</main>
+<script>
+'use strict';
+const subtle = window.crypto && crypto.subtle;
+const $ = id => document.getElementById(id);
+const random = n => crypto.getRandomValues(new Uint8Array(n));
+const join = (...parts) => {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.length; }
+  return all;
+};
+const base64 = bytes => btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''));
+
+// ---- DER, the format of certificates and key files ----
+function der(tag, ...content) {
+  const body = join(...content);
+  const size = [];
+  for (let n = body.length; n > 0; n >>>= 8) size.unshift(n & 255);
+  const head = body.length < 128 ? [body.length] : [128 | size.length, ...size];
+  return join(Uint8Array.of(tag, ...head), body);
+}
+const seq = (...c) => der(0x30, ...c), set = (...c) => der(0x31, ...c), octets = b => der(0x04, b);
+const inside = (n, ...c) => der(0xA0 + n, ...c);
+const NULL = der(0x05);
+function int(value) {
+  let bytes = [];
+  if (value instanceof Uint8Array) bytes = [...value];
+  else do { bytes.unshift(value & 255); value = Math.floor(value / 256); } while (value > 0);
+  while (bytes.length > 1 && bytes[0] === 0) bytes.shift();
+  if (bytes[0] & 128) bytes.unshift(0);
+  return der(0x02, Uint8Array.from(bytes));
+}
+function oid(text) {
+  const [a, b, ...rest] = text.split('.').map(Number);
+  const bytes = [a * 40 + b];
+  for (let n of rest) {
+    const part = [n & 127];
+    while ((n = Math.floor(n / 128)) > 0) part.unshift(128 | (n & 127));
+    bytes.push(...part);
+  }
+  return der(0x06, Uint8Array.from(bytes));
+}
+const ascii = text => new TextEncoder().encode(text);
+const utf16 = text => Uint8Array.from([...text].flatMap(c => [c.charCodeAt(0) >> 8, c.charCodeAt(0) & 255]));
+function time(date) {
+  const digits = date.toISOString().replace(/[-:T]/g, '').slice(0, 14) + 'Z';
+  return date.getUTCFullYear() < 2050 ? der(0x17, ascii(digits.slice(2))) : der(0x18, ascii(digits));
+}
+
+async function certificate(keys) {
+  const algorithm = seq(oid('1.2.840.113549.1.1.11'), NULL); // SHA-256 with RSA
+  const name = seq(set(seq(oid('2.5.4.3'), der(0x0C, ascii('Tech Devourer')))));
+  const from = new Date(), until = new Date(from);
+  from.setUTCDate(from.getUTCDate() - 1);
+  until.setUTCFullYear(until.getUTCFullYear() + 50);
+  const serial = random(16);
+  serial[0] = serial[0] & 127 | 64;
+  const body = seq(inside(0, int(2)), int(serial), algorithm, name, seq(time(from), time(until)), name,
+    new Uint8Array(await subtle.exportKey('spki', keys.publicKey)));
+  const signature = new Uint8Array(await subtle.sign('RSASSA-PKCS1-v1_5', keys.privateKey, body));
+  return seq(body, algorithm, der(0x03, Uint8Array.of(0), signature));
+}
+
+async function encryptedKey(keys, password) {
+  const salt = random(16), iv = random(16), rounds = 200000;
+  const secret = await subtle.importKey('raw', ascii(password), 'PBKDF2', false, ['deriveKey']);
+  const aes = await subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: rounds }, secret,
+    { name: 'AES-CBC', length: 256 }, false, ['encrypt']);
+  const plain = await subtle.exportKey('pkcs8', keys.privateKey);
+  const hidden = new Uint8Array(await subtle.encrypt({ name: 'AES-CBC', iv }, aes, plain));
+  return seq(
+    seq(oid('1.2.840.113549.1.5.13'), seq(
+      seq(oid('1.2.840.113549.1.5.12'), seq(octets(salt), int(rounds), int(32), seq(oid('1.2.840.113549.2.9'), NULL))),
+      seq(oid('2.16.840.1.101.3.4.1.42'), octets(iv)))),
+    octets(hidden));
+}
+
+/** The PKCS #12 checksum key (RFC 7292, appendix B). SHA-256 gives all 32 bytes in one go. */
+async function macKey(password, salt, rounds) {
+  const fill = bytes => Uint8Array.from({ length: 64 * Math.ceil(bytes.length / 64) }, (_, i) => bytes[i % bytes.length]);
+  let digest = join(new Uint8Array(64).fill(3), fill(salt), fill(join(utf16(password), Uint8Array.of(0, 0))));
+  for (let i = 0; i < rounds; i++) digest = new Uint8Array(await subtle.digest('SHA-256', digest));
+  return digest;
+}
+
+async function keyFile(keys, cert, password) {
+  const data = content => seq(oid('1.2.840.113549.1.7.1'), inside(0, octets(content)));
+  const labels = set(
+    seq(oid('1.2.840.113549.1.9.20'), set(der(0x1E, utf16('anycraft')))),
+    seq(oid('1.2.840.113549.1.9.21'), set(octets(Uint8Array.of(1)))));
+  const certBag = seq(oid('1.2.840.113549.1.12.10.1.3'),
+    inside(0, seq(oid('1.2.840.113549.1.9.22.1'), inside(0, octets(cert)))), labels);
+  const keyBag = seq(oid('1.2.840.113549.1.12.10.1.2'), inside(0, await encryptedKey(keys, password)), labels);
+  const safe = seq(data(seq(certBag)), data(seq(keyBag)));
+  const salt = random(16), rounds = 10000;
+  const hmac = await subtle.importKey('raw', await macKey(password, salt, rounds), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const check = new Uint8Array(await subtle.sign('HMAC', hmac, safe));
+  return seq(int(3), data(safe),
+    seq(seq(seq(oid('2.16.840.1.101.3.4.2.1'), NULL), octets(check)), octets(salt), int(rounds)));
+}
+
+// ---- The page ----
+let made = null;
+
+async function makeKey() {
+  const keys = await subtle.generateKey(
+    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 4096, publicExponent: Uint8Array.of(1, 0, 1), hash: 'SHA-256' }, true, ['sign', 'verify']);
+  const password = base64(random(24)).replace(/\+/g, 'a').replace(/\//g, 'b');
+  const cert = await certificate(keys);
+  const fingerprint = Array.from(new Uint8Array(await subtle.digest('SHA-256', cert)), b => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
+  return { key: base64(await keyFile(keys, cert, password)), password, fingerprint };
+}
+
+function saveFile() {
+  const text = `ANYCRAFT SIGNING KEY. KEEP THIS FILE PRIVATE.
+Made ${new Date().toISOString().slice(0, 10)}
+
+Anyone with this file can publish updates that look like yours. Keep two copies in safe places.
+Never put it on GitHub or a website. Without it you cannot update the app that people have installed.
+
+These are the two secrets for GitHub (repository Settings > Secrets and variables > Actions):
+
+SIGNING_PASSWORD
+${made.password}
+
+SIGNING_KEY (one long line)
+${made.key}
+
+Public fingerprint (SHA-256), for Google's developer registration:
+${made.fingerprint}
+`.replace(/\n/g, '\r\n');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  link.download = 'AnyCraft-signing-key-KEEP-PRIVATE.txt';
+  link.click();
+}
+
+async function copy(button, text) {
+  const label = button.textContent;
+  try { await navigator.clipboard.writeText(text); button.textContent = 'COPIED'; }
+  catch { button.textContent = 'COPY IT FROM THE FILE'; }
+  setTimeout(() => { button.textContent = label; }, 2000);
+}
+
+$('make').onclick = async () => {
+  $('make').disabled = true;
+  $('status').textContent = 'Making the key. This can take a minute.';
+  try {
+    made = await makeKey();
+    $('fingerprint').textContent = made.fingerprint;
+    $('result').hidden = false;
+    $('status').textContent = 'Done.';
+    saveFile();
+  } catch (error) {
+    $('make').disabled = false;
+    $('status').textContent = 'That did not work: ' + error.message;
+  }
+};
+$('again').onclick = saveFile;
+document.querySelectorAll('[data-copy]').forEach(b => { b.onclick = () => copy(b, b.dataset.copy); });
+document.querySelectorAll('[data-secret]').forEach(b => { b.onclick = () => copy(b, made[b.dataset.secret]); });
+if (!subtle) {
+  $('make').disabled = true;
+  $('status').textContent = 'This browser cannot make a key here. Open this file in Chrome, Edge or Firefox on a computer.';
+}
+</script>
+</body>
+</html>
